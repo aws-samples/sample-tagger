@@ -1,13 +1,16 @@
-import json
-import boto3
-from typing import List, Dict, Tuple
-from botocore.exceptions import OperationNotPageableError
+import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from botocore.exceptions import ClientError, OperationNotPageableError
+
 
 def get_service_types(account_id, region, service, service_type):
     """
     AWS SNS resources that support tagging.
     Based on: https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sns/client/tag_resource.html
-    
+
     SNS supports tagging for:
     - Topic (SNS topics for pub/sub messaging)
     """
@@ -23,27 +26,36 @@ def get_service_types(account_id, region, service, service_type):
             'arn_format': None  # ARN is provided directly
         }
     }
-    
+
     return resource_configs
 
 
-def discovery(self, session, account_id, region, service, service_type, logger):    
-    
+def discovery(self, session, account_id, region, service, service_type, logger):
+    """
+    Discover SNS topics and their tags.
+
+    1. ListTopics (100 per page) to get every topic.
+    2. tag:GetResources (100 per page) to load all tags in bulk, instead of one
+       sns:ListTagsForResource per topic (hard quota 10 TPS). Topics absent from the
+       response have no tags. The Tagging API is eventually consistent.
+    3. If GetResources fails (e.g. AccessDenied), fall back to per-topic ListTagsForResource.
+    """
+
     status = "success"
     error_message = ""
     resources = []
 
     try:
-        
-        service_types_list = get_service_types(account_id, region, service, service_type)        
+
+        service_types_list = get_service_types(account_id, region, service, service_type)
         if service_type not in service_types_list:
             raise ValueError(f"Unsupported service type: {service_type}")
 
         config = service_types_list[service_type]
-        
+
         # SNS is regional
         client = session.client('sns', region_name=region)
-        
+
         if not hasattr(client, config['method']):
             raise ValueError(f"Method {config['method']} not available for sns client")
 
@@ -58,67 +70,53 @@ def discovery(self, session, account_id, region, service, service_type, logger):
             response = method(**params)
             page_iterator = [response]
 
-        # Process each page of results
+        # Step 1: collect all topics
+        items = []
         for page in page_iterator:
-            items = page[config['key']]
+            items.extend(page[config['key']])
 
-            for item in items:
-                topic_arn = item[config['id_field']]
-                
-                # Extract topic name from ARN
-                topic_name = topic_arn.split(':')[-1] if ':' in topic_arn else topic_arn
-                
-                # Get topic attributes for additional information
-                additional_metadata = {}
-                creation_date = None
-                try:
-                    attrs_response = client.get_topic_attributes(TopicArn=topic_arn)
-                    attributes = attrs_response.get('Attributes', {})
-                    
-                    # Extract useful attributes
-                    additional_metadata = {
-                        'DisplayName': attributes.get('DisplayName', ''),
-                        'Owner': attributes.get('Owner', ''),
-                        'Policy': attributes.get('Policy', '')[:100] + '...' if attributes.get('Policy') else '',
-                        'SubscriptionsConfirmed': attributes.get('SubscriptionsConfirmed', '0'),
-                        'SubscriptionsPending': attributes.get('SubscriptionsPending', '0'),
-                        'SubscriptionsDeleted': attributes.get('SubscriptionsDeleted', '0'),
-                        'DeliveryPolicy': attributes.get('DeliveryPolicy', ''),
-                        'EffectiveDeliveryPolicy': attributes.get('EffectiveDeliveryPolicy', ''),
-                        'KmsMasterKeyId': attributes.get('KmsMasterKeyId', ''),
-                        'FifoTopic': attributes.get('FifoTopic', 'false')
-                    }
-                    
-                except Exception as attr_error:
-                    logger.warning(f"Could not get attributes for topic {topic_name}: {attr_error}")
+        # Step 2: bulk-load tags {topic_arn: {key: value}}; None means fall back to per-topic
+        bulk_tags = {}
+        if items:
+            try:
+                rgta = session.client('resourcegroupstaggingapi', region_name=region)
+                for page in rgta.get_paginator('get_resources').paginate(ResourceTypeFilters=['sns:topic']):
+                    for mapping in page.get('ResourceTagMappingList', []):
+                        bulk_tags[mapping['ResourceARN']] = {t['Key']: t['Value'] for t in mapping.get('Tags', [])}
+            except Exception as e:
+                logger.warning(f"tag:GetResources failed for sns in {region}, falling back to per-topic ListTagsForResource: {e}")
+                bulk_tags = None
 
-                # Get existing tags
+        # Step 3: build resources
+        for item in items:
+            topic_arn = item[config['id_field']]
+
+            # Extract topic name from ARN
+            topic_name = topic_arn.split(':')[-1] if ':' in topic_arn else topic_arn
+
+            if bulk_tags is not None:
+                resource_tags = bulk_tags.get(topic_arn, {})
+            else:
                 resource_tags = {}
                 try:
                     tags_response = client.list_tags_for_resource(ResourceArn=topic_arn)
-                    tags_list = tags_response.get('Tags', [])
-                    # Convert list of tag objects to dict
-                    resource_tags = {tag['Key']: tag['Value'] for tag in tags_list}
+                    resource_tags = {tag['Key']: tag['Value'] for tag in tags_response.get('Tags', [])}
                 except Exception as tag_error:
                     logger.warning(f"Could not retrieve tags for {topic_name}: {tag_error}")
-                    resource_tags = {}
 
-                # Combine original item with additional metadata
-                metadata = {**item, **additional_metadata}
-
-                resources.append({
-                    "account_id": account_id,
-                    "region": region,
-                    "service": service,
-                    "resource_type": service_type,
-                    "resource_id": topic_name,
-                    "name": topic_name,
-                    "creation_date": creation_date,
-                    "tags": resource_tags,
-                    "tags_number": len(resource_tags),
-                    "metadata": metadata,
-                    "arn": topic_arn
-                })
+            resources.append({
+                "account_id": account_id,
+                "region": region,
+                "service": service,
+                "resource_type": service_type,
+                "resource_id": topic_name,
+                "name": topic_name,
+                "creation_date": None,  # SNS ListTopics does not return a creation date
+                "tags": resource_tags,
+                "tags_number": len(resource_tags),
+                "metadata": item,
+                "arn": topic_arn
+            })
 
         logger.info(f'Discovery completed for {service}:{service_type}. Found {len(resources)} {service_type.lower()}s')
 
@@ -132,59 +130,82 @@ def discovery(self, session, account_id, region, service, service_type, logger):
 
 ####----| Tagging method
 def tagging(account_id, region, service, client, resources, tags_string, tags_action, logger):
-    
-    logger.info(f'Tagging # Account : {account_id}, Region : {region}, Service : {service}')
-    
-    results = []    
+    """
+    Add (tags_action=1) or remove (tags_action=2) tags on SNS topics.
+
+    SNS TagResource / UntagResource have a hard quota of 10 TPS per account/region, so calls
+    run in parallel behind a shared rate limiter kept below that quota, with an extra retry
+    on throttling (the quota is shared with any other caller in the account/region).
+
+    `client` is the SNS client created by AWSResourceTagger for the target account/region
+    (child-role credentials). It must be used as-is: creating a new boto3.Session here would
+    silently fall back to the local account's credentials.
+    """
+    max_workers = 5
+    max_tps = 8
+    throttle_retries = 6  # on top of botocore's own retries; backoff 1..16s + jitter
+    throttling_codes = {'Throttling', 'ThrottlingException', 'ThrottledException', 'TooManyRequestsException'}
+
+    logger.info(f'Tagging # Account : {account_id}, Region : {region}, Service : {service}, Resources : {len(resources)}')
+
+    if tags_action not in (1, 2):
+        raise ValueError(f"Unsupported tags_action: {tags_action} (expected 1=add, 2=remove)")
+
     tags = parse_tags(tags_string)
+    sns_tags = [{'Key': t['Key'], 'Value': t['Value']} for t in tags]
+    tag_keys = [t['Key'] for t in tags]
 
-    if tags_action == 2:        
-        tag_keys = [item['Key'] for item in tags]
+    def result(resource, status, error=""):
+        return {
+            'account_id': account_id,
+            'region': region,
+            'service': service,
+            'identifier': resource.identifier,
+            'arn': resource.arn,
+            'status': status,
+            'error': error
+        }
 
-    # Create SNS client
-    session = boto3.Session()
-    sns_client = session.client('sns', region_name=region)
+    if not tags:
+        return [result(r, 'error', 'No valid tags provided') for r in resources]
 
-    for resource in resources:            
-        try:
-            if tags_action == 1:
-                # Add tags - Convert to SNS format (list of objects)
-                sns_tags = [{'Key': tag['Key'], 'Value': tag['Value']} for tag in tags]
-                sns_client.tag_resource(
-                    ResourceArn=resource.arn,
-                    Tags=sns_tags
-                )
-                        
-            elif tags_action == 2:
-                # Remove tags
-                sns_client.untag_resource(
-                    ResourceArn=resource.arn,
-                    TagKeys=tag_keys
-                )
-                    
-            results.append({
-                'account_id': account_id,
-                'region': region,
-                'service': service,
-                'identifier': resource.identifier,
-                'arn': resource.arn,
-                'status': 'success',
-                'error': ""
-            })
-            
-        except Exception as e:
-            logger.error(f"Error processing {service} resource {resource.identifier}: {str(e)}")
-            
-            results.append({
-                'account_id': account_id,
-                'region': region,
-                'service': service,
-                'identifier': resource.identifier,
-                'arn': resource.arn,
-                'status': 'error',
-                'error': str(e)
-            })    
-    
+    # Shared rate limiter: each call reserves the next slot, spaced 1/max_tps seconds apart
+    limiter_lock = threading.Lock()
+    next_slot = [time.monotonic()]
+
+    def wait_for_slot():
+        with limiter_lock:
+            now = time.monotonic()
+            slot = max(now, next_slot[0])
+            next_slot[0] = slot + 1.0 / max_tps
+        if slot > now:
+            time.sleep(slot - now)
+
+    def tag_one(resource):
+        for attempt in range(throttle_retries + 1):
+            try:
+                wait_for_slot()
+                if tags_action == 1:
+                    client.tag_resource(ResourceArn=resource.arn, Tags=sns_tags)
+                else:
+                    client.untag_resource(ResourceArn=resource.arn, TagKeys=tag_keys)
+                return result(resource, 'success')
+            except ClientError as e:
+                if e.response.get('Error', {}).get('Code') in throttling_codes and attempt < throttle_retries:
+                    time.sleep(min(2 ** attempt, 16) * (0.5 + random.random()))
+                    continue
+                logger.error(f"Error processing {service} resource {resource.identifier}: {str(e)}")
+                return result(resource, 'error', str(e))
+            except Exception as e:
+                logger.error(f"Error processing {service} resource {resource.identifier}: {str(e)}")
+                return result(resource, 'error', str(e))
+
+    # botocore clients are thread-safe; the pool reuses the single client passed in
+    with ThreadPoolExecutor(max_workers=min(max_workers, max(len(resources), 1))) as executor:
+        results = list(executor.map(tag_one, resources))
+
+    ok = sum(1 for r in results if r['status'] == 'success')
+    logger.info(f'Tagging completed # {service} {account_id}/{region}: {ok} success, {len(results) - ok} errors')
     return results
 
 

@@ -12,6 +12,7 @@ import logging
 from typing import Dict, Any, Optional
 from fastapi import FastAPI, Request, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -39,14 +40,53 @@ app = FastAPI(
     description="AWS Resource Tagging API - FastAPI Migration"
 )
 
-# Add CORS middleware
+######################################################
+# Local-only access controls
+#
+# The API has no authentication and can run cross-account tagging with the
+# caller's credentials, so it must only be usable from this machine's own UI:
+#   1. Bind to loopback (API_HOST, default 127.0.0.1) - see start.sh / start.ps1 / __main__.
+#   2. TrustedHostMiddleware: only Host localhost / 127.0.0.1 (blocks DNS rebinding).
+#   3. local_request_guard: reject foreign Origin headers, and require
+#      Content-Type: application/json on state-changing requests so cross-site
+#      pages cannot send "simple" (non-preflighted) requests.
+#   4. CORS limited to the local UI origins.
+######################################################
+API_PORT = int(os.environ.get('API_PORT', 3000))
+ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+ALLOWED_ORIGINS = [f"http://{h}:{API_PORT}" for h in ALLOWED_HOSTS] + [
+    o.strip() for o in os.environ.get('API_EXTRA_ORIGINS', '').split(',') if o.strip()
+]  # API_EXTRA_ORIGINS: e.g. "http://localhost:3001" when running the React dev server
+SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+# Innermost: CORS for the local UI origins only (no cookies/credentials are used)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def local_request_guard(request: Request, call_next):
+    """Reject cross-site requests (CSRF) that a loopback bind alone does not stop."""
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        logger.warning(f"Rejected request from origin '{origin}' to {request.url.path}")
+        return JSONResponse(status_code=403, content={"message": "Origin not allowed", "code": "FORBIDDEN"})
+
+    if request.method not in SAFE_METHODS:
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return JSONResponse(status_code=415, content={"message": "Content-Type must be application/json", "code": "UNSUPPORTED_MEDIA_TYPE"})
+
+    return await call_next(request)
+
+
+# Outermost: only accept requests addressed to localhost (blocks DNS rebinding)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 # Static folder for React build
 BUILD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'build')
@@ -327,15 +367,15 @@ async def serve_frontend(path: str):
 if __name__ == "__main__":
     import uvicorn
     
-    # Get port from configuration or environment
-    port = int(os.environ.get('API_PORT', 3000))
-    
-    logger.info(f"Starting Taggr API on port {port}")
-    
+    # Loopback only by default: the API has no authentication (see local-only access controls above)
+    host = os.environ.get('API_HOST', '127.0.0.1')
+
+    logger.info(f"Starting Taggr API on {host}:{API_PORT}")
+
     uvicorn.run(
         "api_core:app",
-        host="0.0.0.0",
-        port=port,
+        host=host,
+        port=API_PORT,
         reload=True,
         log_level="info"
     )
