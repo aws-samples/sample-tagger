@@ -104,6 +104,7 @@ $env:DB_PATH = "dbstore/tagger.db"
 $env:REGION = "us-east-1"
 $env:MAX_WORKERS = "10"
 $env:API_PORT = "3000"
+if (-not $env:API_HOST) { $env:API_HOST = "127.0.0.1" }   # loopback only: the API has no authentication
 $env:DISABLE_AUTH = "true"
 
 Write-Host "  [ok] Environment variables configured:" -ForegroundColor Green
@@ -112,6 +113,7 @@ Write-Host "  DB_PATH: $env:DB_PATH"
 Write-Host "  REGION: $env:REGION"
 Write-Host "  MAX_WORKERS: $env:MAX_WORKERS"
 Write-Host "  API_PORT: $env:API_PORT"
+Write-Host "  API_HOST: $env:API_HOST (local access only)"
 Write-Host "  DISABLE_AUTH: $env:DISABLE_AUTH (Warning: Authentication disabled for local dev)"
 Write-Host ""
 
@@ -132,4 +134,4 @@ Write-Host ""
 
 # Start the FastAPI server from the api directory
 Set-Location $API_DIR
-python -m uvicorn api_core:app --host 0.0.0.0 --port $env:API_PORT --reload
+python -m uvicorn api_core:app --host $env:API_HOST --port $env:API_PORT --reload

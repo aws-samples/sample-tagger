@@ -114,6 +114,7 @@ export DB_PATH="dbstore/tagger.db"
 export REGION="us-east-1"
 export MAX_WORKERS="10"
 export API_PORT="3000"
+export API_HOST="${API_HOST:-127.0.0.1}"   # loopback only: the API has no authentication
 export DISABLE_AUTH="true"
 
 print_success "Environment variables configured:"
@@ -122,6 +123,7 @@ echo "  DB_PATH: $DB_PATH"
 echo "  REGION: $REGION"
 echo "  MAX_WORKERS: $MAX_WORKERS"
 echo "  API_PORT: $API_PORT"
+echo "  API_HOST: $API_HOST (local access only)"
 echo "  DISABLE_AUTH: $DISABLE_AUTH (⚠️  Authentication disabled for local dev)"
 echo ""
 
@@ -142,7 +144,7 @@ echo ""
 
 # Start the FastAPI server from the api directory so imports work
 cd "$API_DIR"
-python -m uvicorn api_core:app --host 0.0.0.0 --port $API_PORT --reload
+python -m uvicorn api_core:app --host "$API_HOST" --port $API_PORT --reload
 
 # Deactivate virtual environment on exit
 deactivate 2>/dev/null || true
